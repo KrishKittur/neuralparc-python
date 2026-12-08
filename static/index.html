@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NeuralPARC Viewer</title>
+<style>
+  :root {
+    --bg: #f6f6f3; --panel: #ffffff; --ink: #1d1d1b; --muted: #6b6b66;
+    --grid: #e3e3de; --obs: #8a8a84; --obs-fill: rgba(138,138,132,0.25);
+    --goal: #2f7d4f; --brs: rgba(70,120,200,0.18); --brs-line: rgba(70,120,200,0.6);
+    --safe: rgba(40,170,90,0.55); --safe-line: #1d8a48;
+    --traj: #2f6fbf; --pick: #d9692b; --bad: #c0392b; --border: #dcdcd6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #161615; --panel: #20201e; --ink: #ececea; --muted: #9a9a94;
+      --grid: #2a2a28; --obs: #a3a39c; --obs-fill: rgba(163,163,156,0.2);
+      --goal: #5cc488; --brs: rgba(110,160,240,0.18); --brs-line: rgba(110,160,240,0.6);
+      --safe: rgba(70,200,120,0.5); --safe-line: #54d18a;
+      --traj: #6fa8ff; --pick: #ff9a5a; --bad: #ff6b5e; --border: #33332f;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink);
+    font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  #wrap { display: flex; height: 100%; }
+  #side { width: 290px; padding: 16px; border-right: 1px solid var(--border);
+    background: var(--panel); overflow-y: auto; }
+  #side h1 { font-size: 15px; margin: 0 0 4px; }
+  #side p { color: var(--muted); margin: 0 0 12px; }
+  .stat { display: flex; justify-content: space-between; padding: 3px 0;
+    border-bottom: 1px dashed var(--border); font-variant-numeric: tabular-nums; }
+  .stat span:first-child { color: var(--muted); }
+  .sec { margin-top: 16px; font-weight: 600; }
+  button { font: inherit; padding: 5px 10px; margin: 4px 4px 0 0; border-radius: 6px;
+    border: 1px solid var(--border); background: var(--bg); color: var(--ink); cursor: pointer; }
+  button:hover { border-color: var(--muted); }
+  .legend div { display: flex; align-items: center; gap: 8px; padding: 2px 0; }
+  .sw { width: 14px; height: 10px; border-radius: 2px; flex: none; }
+  #canvas-wrap { flex: 1; position: relative; }
+  canvas { display: block; width: 100%; height: 100%; cursor: crosshair; }
+  #err { color: var(--bad); white-space: pre-wrap; }
+  @media (max-width: 700px) {
+    #wrap { flex-direction: column; }
+    #side { width: 100%; height: 40%; border-right: 0; border-bottom: 1px solid var(--border); }
+  }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="side">
+    <h1>NeuralPARC drift parking</h1>
+    <p>Drag obstacles or the goal to move them, or drag a corner to resize. Click anywhere to plan from that start point. Scroll to zoom, and drag empty space to pan. Press Delete to remove the selected obstacle.</p>
+    <div class="stat"><span>Safe start area</span><span id="s-area">–</span></div>
+    <div class="stat"><span>Regions reaching goal</span><span id="s-reg">–</span></div>
+    <div class="stat"><span>Update time</span><span id="s-time">–</span></div>
+    <div class="stat"><span>Clicked start</span><span id="s-pick">–</span></div>
+    <div class="stat"><span>Plan k = [v, θβ]</span><span id="s-k">–</span></div>
+    <div id="err"></div>
+    <div class="sec">View</div>
+    <button id="b-fit">Fit scene</button>
+    <button id="b-safe">Zoom to safe set</button>
+    <div class="sec">Scene</div>
+    <button id="b-add">Add obstacle</button>
+    <button id="b-reset">Reset</button>
+    <div class="sec">Legend</div>
+    <div class="legend">
+      <div><span class="sw" style="background:var(--safe)"></span>Certified safe start positions</div>
+      <div><span class="sw" style="background:var(--brs)"></span>Reaches goal (ignoring obstacles)</div>
+      <div><span class="sw" style="background:var(--obs-fill);border:1px solid var(--obs)"></span>Obstacle</div>
+      <div><span class="sw" style="border:2px solid var(--goal)"></span>Goal (position)</div>
+      <div><span class="sw" style="background:var(--traj)"></span>Example certified plans</div>
+      <div><span class="sw" style="background:var(--pick)"></span>Plan from clicked point</div>
+    </div>
+    <p style="margin-top:12px">Start positions are relative to the car's initial heading in the training data. The final heading must lie in [−7π/6, −5π/6].</p>
+  </div>
+  <div id="canvas-wrap"><canvas id="c"></canvas></div>
+</div>
+<script>
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+let scene = null, init = null, result = null, pick = null, carPoly = [];
+let view = { cx: 20, cy: -9, scale: 20 };  // world center, px per meter
+let selected = null;
+
+// ---- coordinates -----------------------------------------------------------
+function resize() {
+  const r = cv.parentElement.getBoundingClientRect(), dpr = devicePixelRatio || 1;
+  cv.width = r.width * dpr; cv.height = r.height * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0); draw();
+}
+const W = () => cv.width / (devicePixelRatio || 1), H = () => cv.height / (devicePixelRatio || 1);
+const toS = (x, y) => [W() / 2 + (x - view.cx) * view.scale, H() / 2 - (y - view.cy) * view.scale];
+const toW = (sx, sy) => [view.cx + (sx - W() / 2) / view.scale, view.cy - (sy - H() / 2) / view.scale];
+function fitBox(x0, y0, x1, y1, pad = 1.15) {
+  view.cx = (x0 + x1) / 2; view.cy = (y0 + y1) / 2;
+  view.scale = Math.min(W() / ((x1 - x0) * pad), H() / ((y1 - y0) * pad)); draw();
+}
+const fitScene = () => fitBox(-2, -22, 42, 4);
+
+// ---- drawing ---------------------------------------------------------------
+function pathPolys(polys) {
+  ctx.beginPath();
+  for (const rings of polys) for (const ring of rings) {
+    ring.forEach(([x, y], i) => { const [sx, sy] = toS(x, y); i ? ctx.lineTo(sx, sy) : ctx.moveTo(sx, sy); });
+    ctx.closePath();
+  }
+}
+function rectOf(o) {
+  return [o.center[0] - o.size[0] / 2, o.center[1] - o.size[1] / 2,
+          o.center[0] + o.size[0] / 2, o.center[1] + o.size[1] / 2];
+}
+function drawRect(o, stroke, fill, isSel) {
+  const [x0, y0, x1, y1] = rectOf(o), [a, b] = toS(x0, y1), [c, d] = toS(x1, y0);
+  if (fill) { ctx.fillStyle = fill; ctx.fillRect(a, b, c - a, d - b); }
+  ctx.strokeStyle = stroke; ctx.lineWidth = isSel ? 2.5 : 1.5; ctx.strokeRect(a, b, c - a, d - b);
+  ctx.fillStyle = stroke;
+  for (const [hx, hy] of [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]) {
+    const [sx, sy] = toS(hx, hy); ctx.fillRect(sx - 3, sy - 3, 6, 6);
+  }
+}
+function drawTraj(p, color, width) {
+  ctx.strokeStyle = color; ctx.lineWidth = width; ctx.beginPath();
+  p.traj.forEach(([x, y], i) => { const [sx, sy] = toS(x, y); i ? ctx.lineTo(sx, sy) : ctx.moveTo(sx, sy); });
+  ctx.stroke();
+  const [sx, sy] = toS(...p.traj[0]);
+  ctx.fillStyle = color; ctx.beginPath(); ctx.arc(sx, sy, 4, 0, 7); ctx.fill();
+  // Car outline at the final pose
+  const [fx, fy] = p.traj[p.traj.length - 1], h = p.heading, L = 4.267 / 2, Wd = 1.988 / 2;
+  ctx.beginPath();
+  [[L, Wd], [-L, Wd], [-L, -Wd], [L, -Wd]].forEach(([u, v], i) => {
+    const [sx, sy] = toS(fx + u * Math.cos(h) - v * Math.sin(h), fy + u * Math.sin(h) + v * Math.cos(h));
+    i ? ctx.lineTo(sx, sy) : ctx.moveTo(sx, sy);
+  });
+  ctx.closePath(); ctx.lineWidth = 1.5; ctx.stroke();
+}
+function draw() {
+  if (!scene) return;
+  ctx.fillStyle = css('--bg'); ctx.fillRect(0, 0, W(), H());
+  // grid
+  const step = [1, 2, 5, 10, 20, 50].find(s => s * view.scale > 40) || 100;
+  const [wx0, wy1] = toW(0, 0), [wx1, wy0] = toW(W(), H());
+  ctx.strokeStyle = css('--grid'); ctx.lineWidth = 1; ctx.beginPath();
+  for (let x = Math.floor(wx0 / step) * step; x <= wx1; x += step) { const [s] = toS(x, 0); ctx.moveTo(s, 0); ctx.lineTo(s, H()); }
+  for (let y = Math.floor(wy0 / step) * step; y <= wy1; y += step) { const [, s] = toS(0, y); ctx.moveTo(0, s); ctx.lineTo(W(), s); }
+  ctx.stroke();
+  ctx.fillStyle = css('--muted'); ctx.font = '11px sans-serif';
+  ctx.fillText(`grid ${step} m`, 8, H() - 8);
+
+  if (result) {
+    pathPolys(result.brs); ctx.fillStyle = css('--brs'); ctx.fill('evenodd');
+    ctx.strokeStyle = css('--brs-line'); ctx.lineWidth = 1; ctx.stroke();
+  }
+  for (const o of scene.obstacles) drawRect(o, css('--obs'), css('--obs-fill'), o === selected);
+  drawRect(scene.goal, css('--goal'), null, scene.goal === selected);
+  if (result) {
+    for (const p of result.plans) drawTraj(p, css('--traj'), 1.5);
+    pathPolys(result.safe); ctx.fillStyle = css('--safe'); ctx.fill('evenodd');
+    ctx.strokeStyle = css('--safe-line'); ctx.lineWidth = 2; ctx.stroke();
+    // safe sets are often tiny; mark each piece so it is visible at any zoom
+    for (const rings of result.safe) {
+      const xs = rings[0].map(p => p[0]), ys = rings[0].map(p => p[1]);
+      const [sx, sy] = toS((Math.min(...xs) + Math.max(...xs)) / 2, (Math.min(...ys) + Math.max(...ys)) / 2);
+      ctx.strokeStyle = css('--safe-line'); ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(sx, sy, 9, 0, 7); ctx.stroke();
+    }
+  }
+  if (pick) {
+    const [sx, sy] = toS(...pick.p0);
+    if (pick.plan) drawTraj(pick.plan, css('--pick'), 2.5);
+    else {
+      ctx.strokeStyle = css('--bad'); ctx.lineWidth = 2; ctx.beginPath();
+      ctx.moveTo(sx - 6, sy - 6); ctx.lineTo(sx + 6, sy + 6); ctx.moveTo(sx + 6, sy - 6); ctx.lineTo(sx - 6, sy + 6); ctx.stroke();
+    }
+  }
+}
+
+// ---- server calls (latest-wins, one in flight) -----------------------------
+let inflight = false, dirty = false;
+async function post(url, body) {
+  const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status); return j;
+}
+async function recompute() {
+  if (inflight) { dirty = true; return; }
+  inflight = true; dirty = false;
+  try {
+    result = await post('/api/compute', scene);
+    document.getElementById('err').textContent = '';
+    document.getElementById('s-area').textContent = result.safe_area < 1 ?
+      `${(result.safe_area * 1e4).toFixed(1)} cm²` : `${result.safe_area.toFixed(2)} m²`;
+    document.getElementById('s-reg').textContent = `${result.n_reach_regions} / ${result.n_regions}`;
+    document.getElementById('s-time').textContent = `${result.timing_ms.total.toFixed(0)} ms`;
+    if (pick) await replan();
+  } catch (e) { document.getElementById('err').textContent = String(e); }
+  inflight = false; draw();
+  if (dirty) recompute();
+}
+async function replan() {
+  pick.plan = (await post('/api/plan', { p0: pick.p0 })).plan;
+  document.getElementById('s-pick').textContent = `(${pick.p0[0].toFixed(2)}, ${pick.p0[1].toFixed(2)})` + (pick.plan ? '' : ' not certified');
+  document.getElementById('s-k').textContent = pick.plan ?
+    `[${pick.plan.k[0].toFixed(3)}, ${pick.plan.k[1].toFixed(3)}]` : '–';
+}
+
+// ---- interaction -----------------------------------------------------------
+function hit(wx, wy) {
+  const tol = 8 / view.scale;
+  for (const o of [scene.goal, ...scene.obstacles].reverse()) {
+    const [x0, y0, x1, y1] = rectOf(o);
+    const corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    for (let i = 0; i < 4; i++)
+      if (Math.abs(wx - corners[i][0]) < tol && Math.abs(wy - corners[i][1]) < tol)
+        return { o, mode: 'resize', anchor: corners[(i + 2) % 4] };
+    if (wx > x0 && wx < x1 && wy > y0 && wy < y1) return { o, mode: 'move' };
+  }
+  return null;
+}
+let drag = null;
+cv.addEventListener('pointerdown', e => {
+  const [wx, wy] = toW(e.offsetX, e.offsetY), h = hit(wx, wy);
+  cv.setPointerCapture(e.pointerId);
+  drag = { h, sx: e.offsetX, sy: e.offsetY, wx, wy, moved: false,
+           c0: h ? [...h.o.center] : null, v0: { ...view } };
+  selected = h ? h.o : null; draw();
+});
+cv.addEventListener('pointermove', e => {
+  if (!drag) {
+    const h = hit(...toW(e.offsetX, e.offsetY));
+    cv.style.cursor = h ? (h.mode === 'resize' ? 'nwse-resize' : 'move') : 'crosshair'; return;
+  }
+  if (Math.hypot(e.offsetX - drag.sx, e.offsetY - drag.sy) > 3) drag.moved = true;
+  if (!drag.moved) return;
+  const [wx, wy] = toW(e.offsetX, e.offsetY);
+  if (!drag.h) {
+    view.cx = drag.v0.cx - (e.offsetX - drag.sx) / view.scale;
+    view.cy = drag.v0.cy + (e.offsetY - drag.sy) / view.scale; draw(); return;
+  }
+  const o = drag.h.o;
+  if (drag.h.mode === 'move') {
+    o.center = [drag.c0[0] + wx - drag.wx, drag.c0[1] + wy - drag.wy];
+  } else {
+    const [ax, ay] = drag.h.anchor;
+    o.size = [Math.max(0.2, Math.abs(wx - ax)), Math.max(0.2, Math.abs(wy - ay))];
+    o.center = [(wx + ax) / 2, (wy + ay) / 2];
+  }
+  draw(); if (drag.h.mode === 'move') recompute();
+});
+cv.addEventListener('pointerup', async e => {
+  const d = drag; drag = null;
+  if (d && d.h && d.h.mode === 'resize') {  // snap size so the server cache is reused
+    d.h.o.size = d.h.o.size.map(s => Math.round(s * 20) / 20); recompute();
+  }
+  if (d && !d.moved && !d.h) {
+    pick = { p0: toW(e.offsetX, e.offsetY) }; await replan(); draw();
+  }
+});
+cv.addEventListener('wheel', e => {
+  e.preventDefault();
+  const [wx, wy] = toW(e.offsetX, e.offsetY), f = Math.exp(-e.deltaY * 0.0015);
+  view.scale = Math.min(5e4, Math.max(2, view.scale * f));
+  const [nx, ny] = toW(e.offsetX, e.offsetY); view.cx += wx - nx; view.cy += wy - ny; draw();
+}, { passive: false });
+addEventListener('keydown', e => {
+  if ((e.key === 'Delete' || e.key === 'Backspace') && selected && selected !== scene.goal) {
+    scene.obstacles = scene.obstacles.filter(o => o !== selected); selected = null; recompute();
+  }
+});
+document.getElementById('b-fit').onclick = fitScene;
+document.getElementById('b-safe').onclick = () => {
+  if (!result || !result.safe.length) return;
+  const pts = result.safe.flatMap(r => r[0]);
+  const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
+  const pad = 0.3;
+  fitBox(Math.min(...xs) - pad, Math.min(...ys) - pad, Math.max(...xs) + pad, Math.max(...ys) + pad, 1.1);
+};
+document.getElementById('b-add').onclick = () => {
+  scene.obstacles.push({ center: [view.cx, view.cy], size: [4.25, 2.0] }); recompute();
+};
+document.getElementById('b-reset').onclick = () => {
+  scene = structuredClone(init); pick = null; selected = null; recompute();
+};
+addEventListener('resize', resize);
+
+(async () => {
+  const s = await (await fetch('/api/scene')).json();
+  init = { obstacles: s.obstacles, goal: s.goal, heading: s.heading };
+  scene = structuredClone(init); carPoly = s.car_poly;
+  resize(); fitScene(); recompute();
+})();
+</script>
+</body>
+</html>

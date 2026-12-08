@@ -1,0 +1,11 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Generated cache (rebuilt on first run)
+cache/
+
+# macOS
+.DS_Store
